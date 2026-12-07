@@ -1,0 +1,765 @@
+// Queet: Quits a Dock app when its last window is closed.
+// No UI, event-driven, official APIs only.
+// Settings: open the app (settings window) or use Terminal (domain com.zzuuuiii.queet): (key names stay as they are so existing settings keep working)
+//   defaults write com.zzuuuiii.queet ausnahmen -array com.example.app …    Apps that are never quit
+//   defaults write com.zzuuuiii.queet pause -bool true                        Pause
+//   defaults write com.zzuuuiii.queet gnadenfrist -float 0.5                  Wait time (long: gnadenfrist-lang)
+// Check: Queet.app/Contents/MacOS/queet --check
+import AppKit
+import ApplicationServices
+import ServiceManagement
+
+let defaults = UserDefaults.standard // domain com.zzuuuiii.queet (bundle ID)
+// Grace period (measured: windows vanish from the list after < 0.15 s).
+// Short normally, long when the app has only just launched or windows were opened and closed shortly
+// before (loading window, Open dialog, welcome window → document window).
+func shortGrace() -> Double { let v = defaults.double(forKey: "gnadenfrist"); return v > 0 ? v : 0.5 }
+func longGrace() -> Double { let v = defaults.double(forKey: "gnadenfrist-lang"); return v > 0 ? v : 2.5 }
+var lastWindowActivity: [pid_t: Date] = [:]
+var hadMainWindow: Set<pid_t> = []
+var subroles: [pid_t: [(AXUIElement, String)]] = [:] // window → subrole, or "panel"
+let alwaysExempt: Set<String> = ["com.apple.finder", "com.zzuuuiii.queet"]
+
+/// Log in ~/Library/Logs/queet.log (autostart via SMAppService redirects nothing)
+let logPath = NSHomeDirectory() + "/Library/Logs/queet.log"
+func log(_ s: String) {
+    let z = ISO8601DateFormatter().string(from: Date()) + " " + s + "\n"
+    if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
+    guard let h = FileHandle(forWritingAtPath: logPath) else { return }
+    h.seekToEndOfFile(); h.write(Data(z.utf8)); try? h.close()
+}
+
+/// Recently quit apps for the settings window (newest first, at most 20)
+func rememberQuit(_ id: String?) {
+    guard let id else { return }
+    var list = (defaults.array(forKey: "verlauf") as? [[String: Any]]) ?? []
+    list.removeAll { ($0["id"] as? String) == id }
+    list.insert(["id": id, "zeit": Date()], at: 0)
+    defaults.set(Array(list.prefix(20)), forKey: "verlauf")
+}
+
+func isExempt(_ app: NSRunningApplication) -> Bool {
+    guard let id = app.bundleIdentifier else { return true }
+    if alwaysExempt.contains(id) { return true }
+    let list = (defaults.array(forKey: "ausnahmen") as? [String]) ?? []
+    return list.contains { $0.caseInsensitiveCompare(id) == .orderedSame }
+}
+
+func attr<T>(_ el: AXUIElement, _ n: String) -> T? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, n as CFString, &v) == .success else { return nil }
+    return v as? T
+}
+
+/// Does the app still have a real window? When in doubt, yes (then nothing is quit).
+func hasWindow(_ app: NSRunningApplication) -> Bool {
+    let pid = app.processIdentifier
+    let a = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(a, 0.5)
+    var v: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(a, kAXWindowsAttribute as CFString, &v)
+    guard err == .success, let ws = v as? [AXUIElement] else { return true } // app not responding: leave it alone
+    // Accessibility: every window counts, including minimized and hidden ones
+    if ws.contains(where: { (attr($0, kAXSubroleAttribute) as String?) != nil || (attr($0, kAXMinimizedAttribute) as Bool?) == true }) { return true }
+    // Windows on other desktops or in full screen are not listed by Accessibility.
+    // So keep our own list: every normal window that opened and has not closed yet counts as open.
+    // Re-check it fresh each time: Open/Save windows are often just hidden and do not count,
+    // windows that are no longer valid are dropped.
+    var kept: [(AXUIElement, String)] = []
+    var isOpen = false
+    for (w, role) in subroles[pid] ?? [] {
+        var v: CFTypeRef?
+        if AXUIElementCopyAttributeValue(w, kAXRoleAttribute as CFString, &v) == .invalidUIElement { continue }
+        let now = (attr(w, kAXSubroleAttribute) as String?) ?? role
+        let id = attr(w, kAXIdentifierAttribute) as String?
+        let panel = id == "open-panel" || id == "save-panel"
+        kept.append((w, panel ? "panel" : now))
+        if !panel && now == kAXStandardWindowSubrole as String { isOpen = true }
+    }
+    subroles[pid] = kept
+    if isOpen { return true }
+    return false
+}
+
+func grace(_ app: NSRunningApplication, panel: Bool) -> Double {
+    let pid = app.processIdentifier
+    if panel { return longGrace() } // Open/Save window closed: usually the document follows right away
+    if let start = app.launchDate, Date().timeIntervalSince(start) < 15 { return longGrace() }
+    if let t = lastWindowActivity[pid], Date().timeIntervalSince(t) < 3 { return longGrace() }
+    return shortGrace()
+}
+
+var scheduled: Set<pid_t> = []
+var quitByMe: Set<pid_t> = []
+
+/// Does the app have a minimized window? (That keeps it open, even if it has hidden itself)
+func hasMinimized(_ app: NSRunningApplication) -> Bool {
+    let a = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(a, 0.5)
+    guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { return true }
+    return ws.contains { (attr($0, kAXMinimizedAttribute) as Bool?) == true }
+}
+
+/// hidden: the app hid itself completely when closing (e.g. Gemini). Then all that counts is whether it
+/// is still hidden and has no minimized window; its hidden windows do not count.
+func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: String) {
+    guard !scheduled.contains(pid) else { return }
+    guard let app0 = NSRunningApplication(processIdentifier: pid) else { return }
+    scheduled.insert(pid)
+    let f = grace(app0, panel: panel)
+    // Normal closing of the last window: bring the app behind it to the front immediately, not only
+    // after quitting (otherwise focus briefly stays with the windowless app)
+    // (wait briefly until the window has vanished from the list)
+    if !panel {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard app0.isActive, isCandidate(app0), !(hidden ? (!app0.isHidden || hasMinimized(app0)) : hasWindow(app0)),
+                  let next = appBehind(pid) else { return }
+            bringToFront(next)
+        }
+    }
+    // Check twice: after the grace period and once more shortly afterwards
+    func isOpen(_ app: NSRunningApplication) -> Bool {
+        hidden ? (!app.isHidden || hasMinimized(app)) : hasWindow(app)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + f) {
+        guard let app = NSRunningApplication(processIdentifier: pid), isCandidate(app), !isOpen(app) else { scheduled.remove(pid); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            scheduled.remove(pid)
+            guard isCandidate(app), !isOpen(app) else { return }
+            hadMainWindow.remove(pid)
+            log("quitting \(app.bundleIdentifier ?? "?") (\(reason), delay \(f) s)")
+            // Add to "Recently quit" only once it is really gone (cancelling on unsaved changes)
+            quitByMe.insert(pid)
+            app.terminate() // like Command-Q: the app may ask (e.g. unsaved changes)
+        }
+    }
+}
+
+/// The app with the topmost visible window behind the app pid (like macOS after quitting)
+func appBehind(_ pid: pid_t) -> NSRunningApplication? {
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+        guard let p = w[kCGWindowOwnerPID as String] as? pid_t, p != pid, p != getpid(),
+              let app = NSRunningApplication(processIdentifier: p), app.activationPolicy == .regular, !app.isHidden else { continue }
+        return app
+    }
+    return NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+}
+
+/// Brings an app to the front. Via Accessibility, because macOS may otherwise ignore switches
+/// from background apps.
+func bringToFront(_ app: NSRunningApplication) {
+    let el = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(el, 0.5)
+    if AXUIElementSetAttributeValue(el, kAXFrontmostAttribute as CFString, kCFBooleanTrue) != .success { app.activate() }
+}
+
+/// Regular Dock apps only. Never menu bar and background apps (rcmd, BarDrop, helpers).
+func isCandidate(_ app: NSRunningApplication) -> Bool {
+    !app.isTerminated && app.isFinishedLaunching && app.activationPolicy == .regular
+        && !defaults.bool(forKey: "pause") && !isExempt(app)
+}
+
+// MARK: Observer per app (event-driven, no constant polling)
+
+var observers: [pid_t: AXObserver] = [:]
+
+func trackWindow(_ pid: pid_t, _ w: AXUIElement) {
+    if (subroles[pid] ?? []).contains(where: { CFEqual($0.0, w) }) { return }
+    var role = (attr(w, kAXSubroleAttribute) as String?) ?? "?"
+    if let id = attr(w, kAXIdentifierAttribute) as String?, id == "open-panel" || id == "save-panel" { role = "panel" }
+    subroles[pid, default: []].append((w, role))
+    if role == kAXStandardWindowSubrole as String { hadMainWindow.insert(pid) }
+    // Brand-new windows often have no subrole yet. Read it later, otherwise closing them
+    // (via the menu or a button in the app) triggers nothing.
+    if role == "?" {
+        for t in [0.3, 1.0, 3.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) {
+                guard let i = subroles[pid]?.firstIndex(where: { CFEqual($0.0, w) }), subroles[pid]![i].1 == "?",
+                      let fresh = attr(w, kAXSubroleAttribute) as String? else { return }
+                subroles[pid]![i].1 = fresh
+                if fresh == kAXStandardWindowSubrole as String { hadMainWindow.insert(pid) }
+            }
+        }
+    }
+}
+
+/// Was the closed window a normal window? Dialogs, loading windows and palettes trigger nothing.
+func closedWindowRole(_ pid: pid_t, _ el: AXUIElement) -> String {
+    guard var list = subroles[pid], let i = list.firstIndex(where: { CFEqual($0.0, el) }) else { return "?" } // unknown: treat as normal
+    let role = list.remove(at: i).1
+    subroles[pid] = list
+    return role
+}
+
+let axCallback: AXObserverCallback = { _, element, name, refcon in
+    let pid = pid_t(Int(bitPattern: refcon))
+    // Set the timestamp only after the check, otherwise the closing itself counts as "just active"
+    defer { lastWindowActivity[pid] = Date() }
+    if name as String == kAXWindowCreatedNotification {
+        if let o = observers[pid] {
+            AXObserverAddNotification(o, element, kAXUIElementDestroyedNotification as CFString, refcon)
+            trackWindow(pid, element)
+        }
+    } else {
+        // Only windows the helper knows as normal windows. Unknown ones (invisible
+        // helper windows, e.g. in Mail, WhatsApp, Calendar at launch) trigger nothing: otherwise
+        // apps were quit whose windows had never been closed
+        let role = closedWindowRole(pid, element)
+        if role == "panel" { checkApp(pid, panel: true, reason: "open panel closed") }
+        else if role == kAXStandardWindowSubrole as String { checkApp(pid, reason: "window closed") }
+    }
+}
+
+func observeApp(_ app: NSRunningApplication) {
+    let pid = app.processIdentifier
+    // Observe already during launch, so restored windows (also on other desktops) arrive as "opened".
+    // Menu bar apps are filtered out in isCandidate().
+    guard app.activationPolicy == .regular || !app.isFinishedLaunching, app.activationPolicy != .prohibited,
+          !app.isTerminated, observers[pid] == nil else { return }
+    var o: AXObserver?
+    guard AXObserverCreate(pid, axCallback, &o) == .success, let obs = o else { return }
+    let ref = UnsafeMutableRawPointer(bitPattern: Int(pid))
+    let a = AXUIElementCreateApplication(pid)
+    // Just-launched apps are sometimes not reachable yet: retry later
+    guard AXObserverAddNotification(obs, a, kAXWindowCreatedNotification as CFString, ref) == .success else { return }
+    if let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) {
+        for w in ws { AXObserverAddNotification(obs, w, kAXUIElementDestroyedNotification as CFString, ref); trackWindow(pid, w) }
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+    observers[pid] = obs
+}
+
+func forget(_ pid: pid_t) {
+    subroles[pid] = nil; lastWindowActivity[pid] = nil; hadMainWindow.remove(pid)
+    if let o = observers.removeValue(forKey: pid) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .defaultMode)
+    }
+}
+
+func observeAll() { NSWorkspace.shared.runningApplications.forEach(observeApp) }
+
+/// Catch up on windows that only become visible now (e.g. after switching to another desktop).
+func catchUp() {
+    for (pid, obs) in observers {
+        let a = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(a, 0.3)
+        guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { continue }
+        let ref = UnsafeMutableRawPointer(bitPattern: Int(pid))
+        for w in ws where !(subroles[pid] ?? []).contains(where: { CFEqual($0.0, w) }) {
+            AXObserverAddNotification(obs, w, kAXUIElementDestroyedNotification as CFString, ref)
+            trackWindow(pid, w)
+        }
+    }
+}
+
+// MARK: Windows that are only hidden when closed
+
+/// Some apps hide their window when closing instead of closing it (Calendar, many
+/// Electron apps). Then no "window closed" arrives. So detect clicks on the red button and Command-W
+/// ourselves and then check whether the window is gone (model: Swift Quit, PR #64).
+let systemWide = AXUIElementCreateSystemWide()
+let checkQueue = DispatchQueue(label: "queet.click", qos: .userInitiated)
+
+func closeDetected(_ pid: pid_t, _ window: AXUIElement, wasHidden: Bool) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+        // The app hid itself completely when closing instead of closing the window (Gemini).
+        // Command-H alone does not trigger this, because the red button or Command-W must come first.
+        if let app = NSRunningApplication(processIdentifier: pid), app.isHidden, !wasHidden {
+            log("App hides itself when closed: \(app.bundleIdentifier ?? "?")")
+            checkApp(pid, hidden: true, reason: "app hidden")
+            return
+        }
+        let a = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(a, 0.5)
+        guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { return }
+        // Still visible (only a tab closed, Cancel chosen): do nothing
+        if ws.contains(where: { CFEqual($0, window) }) { return }
+        var v: CFTypeRef?
+        // Really destroyed: the user closed it themselves, so check (even if the helper
+        // did not know the window)
+        if AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &v) == .invalidUIElement {
+            checkApp(pid, reason: "closed by user")
+            return
+        }
+        // Hidden: remove it from our own list, otherwise it would still count as open
+        if let i = subroles[pid]?.firstIndex(where: { CFEqual($0.0, window) }) {
+            let role = subroles[pid]!.remove(at: i).1
+            guard role == kAXStandardWindowSubrole as String || role == "?" else { return }
+        }
+        log("Window hidden instead of closed: \(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "?")")
+        checkApp(pid, reason: "window hidden")
+    }
+}
+
+// MARK: Command-Q quits completely
+
+/// Some apps do not quit fully on Command-Q: they keep running without a window or leave
+/// their own helper processes behind. After Command-Q Queet cleans up, with the same protection rules as for
+/// the close button: exceptions, Finder, pause, menu bar and background apps are left untouched.
+/// Only the app itself and processes it started itself are quit; whatever macOS starts separately
+/// (login items, menu bar helpers, services) keeps running.
+/// If a window stays open (Cancel, "hold Command-Q"), nothing happens; with a
+/// Save dialog Queet waits until the user has decided.
+func handleCmdQ(_ app: NSRunningApplication) {
+    guard isCandidate(app), let package = app.bundleURL?.resolvingSymlinksInPath().path,
+          !package.hasPrefix("/System/") else { return }
+    let children = ownChildren(app.processIdentifier, package)
+    log("⌘Q: \(app.bundleIdentifier ?? "?")")
+    quitRecords = quitRecords.filter { Date().timeIntervalSince($0.value.time) < 30 }
+    quitRecords[package] = (app.processIdentifier, Date())
+    followUpCmdQ(app, children, step: 1, withoutSince: nil)
+}
+
+/// After Command-Q: bundle → quit app and time (to detect a relaunch)
+var quitRecords: [String: (pid: pid_t, time: Date)] = [:]
+
+/// If an app relaunches in the background without a window shortly after Command-Q, a helper from its
+/// own bundle is keeping it alive (Roblox: the menu bar helper immediately relaunches the game "into the bar").
+/// The new process often reports itself as a menu bar app; that does not count here, because the user
+/// has just quit the app with Command-Q themselves. Then quit the app and everything from its bundle. If the user opens the app again (with a window,
+/// in the foreground), nothing happens.
+func relaunched(_ app: NSRunningApplication) {
+    guard let package = app.bundleURL?.resolvingSymlinksInPath().path, let q = quitRecords[package],
+          q.pid != app.processIdentifier, Date().timeIntervalSince(q.time) < 30 else { return }
+    for t in [2.0, 5.0] {
+        DispatchQueue.main.asyncAfter(deadline: .now() + t) {
+            guard quitRecords[package] != nil, !app.isTerminated, !app.isActive, !defaults.bool(forKey: "pause"), !isExempt(app), hasNoWindow(app), !isAskingUser(app) else { return }
+            quitRecords[package] = nil
+            log("⌘Q: \(app.bundleIdentifier ?? "?") relaunched itself in the background, quitting everything in the bundle")
+            quitPackage(package, app)
+        }
+    }
+}
+
+/// Forcibly quit the app and everything from its bundle, helpers first (otherwise they relaunch the app).
+/// Real background services are left alone: what macOS manages as its own service (login items under
+/// "Allow in the Background", the app's services, update installers) Queet does not touch. Only
+/// what the app itself started as an app (e.g. a menu bar helper) and its processes are quit.
+func quitPackage(_ package: String, _ app: NSRunningApplication) {
+    let services = launchdServices()
+    NSWorkspace.shared.runningApplications.filter { a in
+        guard a != app, !services.contains(a.processIdentifier), let p = a.bundleURL?.resolvingSymlinksInPath().path else { return false }
+        return p == package || p.hasPrefix(package + "/")
+    }.forEach { $0.forceTerminate() }
+    app.forceTerminate()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+        let rest = processesIn(package).filter { !services.contains($0) }; rest.forEach { kill($0, SIGTERM) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { processesIn(package).filter { !services.contains($0) }.forEach { kill($0, SIGKILL) } }
+    }
+}
+
+/// Processes that launchd manages as its own service (label not "application.…", those are
+/// normally opened apps). Read only when needed, not constantly.
+func launchdServices() -> Set<pid_t> {
+    let p = Process(); let pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = ["list"]
+    p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return [] }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    var result: Set<pid_t> = []
+    for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+        let parts = line.split(separator: "\t")
+        guard parts.count == 3, let pid = pid_t(parts[0]), !parts[2].hasPrefix("application.") else { continue }
+        result.insert(pid)
+    }
+    return result
+}
+
+private func followUpCmdQ(_ app: NSRunningApplication, _ children: [(pid: pid_t, path: String)], step: Int, withoutSince: Int?) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        if app.isTerminated { quitLeftovers(children); return }
+        // Not isCandidate(): in the bar the app often reports itself as a menu bar app
+        guard step < 600, !defaults.bool(forKey: "pause"), !isExempt(app) else { return } // wait at most 5 min
+        if isAskingUser(app) { followUpCmdQ(app, children, step: step + 1, withoutSince: nil); return }
+        guard hasNoWindow(app) else {
+            // Window still there: the app may close its windows for a few seconds
+            if step < 8 { followUpCmdQ(app, children, step: step + 1, withoutSince: nil) }
+            return
+        }
+        let since = withoutSince ?? step
+        let duration = step - since // half-seconds without a window
+        // Switched to the menu bar: the app wants to keep running, a helper from its bundle often
+        // relaunches it otherwise. Still normal (Dock app): it may just be quitting slowly (saving,
+        // shutting down a virtual machine), so wait much longer and quit only the app itself.
+        let inMenuBar = app.activationPolicy != .regular
+        if duration == 4 { app.terminate() } // after 2 s ask normally
+        if duration < (inMenuBar ? 8 : 60) { followUpCmdQ(app, children, step: step + 1, withoutSince: since); return }
+        quitByMe.insert(app.processIdentifier)
+        if inMenuBar, let package = app.bundleURL?.resolvingSymlinksInPath().path {
+            log("⌘Q: \(app.bundleIdentifier ?? "?") kept running in the menu bar, quitting everything in the bundle")
+            quitRecords[package] = nil; quitPackage(package, app)
+        } else {
+            log("⌘Q: \(app.bundleIdentifier ?? "?") not responding, force-quit")
+            app.forceTerminate(); quitLeftovers(children)
+        }
+    }
+}
+
+/// Processes from the bundle that the app started itself (not separate apps such as menu bar helpers)
+func ownChildren(_ pid: pid_t, _ package: String) -> [(pid: pid_t, path: String)] {
+    processesIn(package).compactMap { k in
+        var info = proc_bsdinfo(); var buffer = [CChar](repeating: 0, count: 4096)
+        guard proc_pidinfo(k, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0,
+              pid_t(info.pbi_ppid) == pid, NSRunningApplication(processIdentifier: k) == nil,
+              proc_pidpath(k, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return (k, String(cString: buffer))
+    }
+}
+
+/// Own helper processes that keep running after quitting: first gently, then forcibly
+func quitLeftovers(_ children: [(pid: pid_t, path: String)]) {
+    // Still the same process? (handed over to launchd, same executable; PIDs get reused)
+    func orphaned(_ k: (pid: pid_t, path: String)) -> Bool {
+        var info = proc_bsdinfo(); var buffer = [CChar](repeating: 0, count: 4096)
+        return proc_pidinfo(k.pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 && info.pbi_ppid == 1
+            && proc_pidpath(k.pid, &buffer, UInt32(buffer.count)) > 0 && String(cString: buffer) == k.path
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+        let rest = children.filter(orphaned)
+        guard !rest.isEmpty else { return }
+        log("⌘Q: quitting \(rest.count) remaining helper processes")
+        rest.forEach { kill($0.pid, SIGTERM) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { rest.filter(orphaned).forEach { kill($0.pid, SIGKILL) } }
+    }
+}
+
+/// Does the app have no window left here (neither open nor minimized nor a dialog)? Invisible
+/// bars and hidden windows do not count. If the app does not respond: it has windows.
+func hasNoWindow(_ app: NSRunningApplication) -> Bool {
+    let a = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(a, 0.5)
+    guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { return false }
+    return !ws.contains { w in
+        let r = attr(w, kAXSubroleAttribute) as String?
+        return r == kAXStandardWindowSubrole as String || r == kAXDialogSubrole as String
+            || (attr(w, kAXMinimizedAttribute) as Bool?) == true
+    }
+}
+
+func watchInput() {
+    NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { _ in
+        let p = NSEvent.mouseLocation
+        guard let height = NSScreen.screens.first?.frame.height else { return }
+        // Accessibility counts from the top left, AppKit from the bottom left
+        let x = Float(p.x), y = Float(height - p.y)
+        checkQueue.async {
+            var el: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(systemWide, x, y, &el) == .success, let el,
+                  (attr(el, kAXSubroleAttribute) as String?) == kAXCloseButtonSubrole as String,
+                  let window: AXUIElement = attr(el, kAXWindowAttribute) else { return }
+            var pid: pid_t = 0
+            AXUIElementGetPid(el, &pid)
+            DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false) }
+        }
+    }
+    NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { e in
+        // By character instead of key code, so it works with any keyboard layout
+        let key = e.charactersIgnoringModifiers?.lowercased()
+        if key == "q", !e.isARepeat, e.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+           let app = NSWorkspace.shared.frontmostApplication {
+            handleCmdQ(app); return
+        }
+        // Command-W without other modifier keys
+        guard key == "w", e.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+              let app = NSWorkspace.shared.frontmostApplication else { return }
+        let pid = app.processIdentifier
+        checkQueue.async {
+            let a = AXUIElementCreateApplication(pid)
+            guard let window: AXUIElement = attr(a, kAXFocusedWindowAttribute) else { return }
+            DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false) }
+        }
+    }
+}
+
+var knownApps: Set<pid_t> = []
+var appListObserver: NSKeyValueObservation?
+
+func startBackground() {
+    let nc = NSWorkspace.shared.notificationCenter
+    // See new processes immediately (earlier than "app launched"), with brief retries
+    knownApps = Set(NSWorkspace.shared.runningApplications.map { $0.processIdentifier })
+    appListObserver = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { ws, _ in
+        DispatchQueue.main.async {
+            for app in ws.runningApplications where !knownApps.contains(app.processIdentifier) {
+                knownApps.insert(app.processIdentifier)
+                relaunched(app)
+                for t in [0.0, 0.05, 0.15, 0.3, 0.6, 1.0, 2.0] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { observeApp(app) } }
+            }
+        }
+    }
+    nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { n in
+        guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        // Some apps become reachable for Accessibility only after a short while
+        for t in [0.5, 2.0, 5.0] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { observeApp(app) } }
+    }
+    nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { n in
+        guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if quitByMe.remove(app.processIdentifier) != nil { rememberQuit(app.bundleIdentifier) }
+        forget(app.processIdentifier); knownApps.remove(app.processIdentifier)
+    }
+    nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { _ in
+        // Windows appear in the list only after the switch animation: check several times
+        for t in [0.5, 1.5, 3.0] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { catchUp() } }
+    }
+    // Catch up on apps that were not yet reachable at launch, upon activation
+    nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
+        if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            observeApp(app)
+            if app.processIdentifier != getpid() { lastOtherApp = app }
+        }
+    }
+
+    nc.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { n in
+        // Only apps launched after Queet: for older ones Queet does not know windows on other
+        // desktops and in full screen and would wrongly quit them on an app switch
+        // (seen with Safari after a Queet restart)
+        guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              hadMainWindow.contains(app.processIdentifier),
+              let start = app.launchDate, let since = observingSince, start > since else { return }
+        checkApp(app.processIdentifier, reason: "app switched")
+    }
+
+    // No system dialog: the user grants permission once themselves under Accessibility
+    if !AXIsProcessTrusted() {
+        log("Waiting for Accessibility permission")
+        // Ask only the very first time after the permission is granted, so Queet appears in the list
+        if !defaults.bool(forKey: "freigabe-gefragt") {
+            defaults.set(true, forKey: "freigabe-gefragt")
+            AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        }
+    }
+    startWhenTrusted()
+}
+
+/// From here on Queet observes every freshly launched app from the start
+var observingSince: Date?
+
+// Wait for the permission without burdening the app
+func startWhenTrusted() {
+    if AXIsProcessTrusted() {
+        observingSince = Date()
+        AXUIElementSetMessagingTimeout(systemWide, 1.0)
+        observeAll(); watchInput(); log("running"); return
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { startWhenTrusted() }
+}
+
+// MARK: Right-click in Finder: "Quit App" and "Quit and Move to Trash"
+
+/// First quit normally, then forcibly, finally leftover helper processes from the app bundle.
+/// If the app asks (e.g. Save dialog), Queet waits until the user has decided.
+/// If the user cancels there, the app stays open.
+final class Services: NSObject {
+    @objc func quitApp(_ pb: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        perform(pb) { forceQuit($0) }
+    }
+
+    /// Like "Quit App", afterwards the app is in the Trash (like deleting in Finder, restorable)
+    @objc func trashApp(_ pb: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        perform(pb) { package in
+            guard !package.hasPrefix("/System/") else { return }
+            if package == Bundle.main.bundlePath { deleteSelf(); return }
+            forceQuit(package) { ok in if ok { moveToTrash(package) } }
+        }
+    }
+
+    private func perform(_ pb: NSPasteboard, _ body: (String) -> Void) {
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        // macOS brings Queet to the front for the service: return focus to Finder right away
+        let previous = lastOtherApp
+        if let previous { bringToFront(previous) }
+        for u in urls { body(u.resolvingSymlinksInPath().path) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(), let previous, !previous.isTerminated { bringToFront(previous) }
+        }
+    }
+}
+let services = Services()
+/// Last active app other than Queet (for the service)
+var lastOtherApp: NSRunningApplication?
+
+func moveToTrash(_ package: String) {
+    let url = URL(fileURLWithPath: package)
+    NSWorkspace.shared.recycle([url]) { _, failure in
+        guard let failure else { log("Moved to Trash: \(url.lastPathComponent)"); return }
+        log("Moving to Trash failed: \(failure.localizedDescription)")
+        // Permissions are usually missing (e.g. App Store apps): Finder then asks for the password
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = L("„\(url.deletingPathExtension().lastPathComponent)“ ist beendet, liegt aber noch nicht im Papierkorb.", "“\(url.deletingPathExtension().lastPathComponent)” was quit but is not in the Trash yet.")
+        a.informativeText = L("Queet darf die App nicht verschieben. Leg sie im Finder in den Papierkorb, der Finder fragt dann nach deinem Passwort.", "Queet isn’t allowed to move the app. Move it to the Trash in the Finder; the Finder will ask for your password.")
+        a.addButton(withTitle: L("Im Finder zeigen", "Show in Finder")); a.addButton(withTitle: L("Abbrechen", "Cancel"))
+        if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+}
+
+/// Delete Queet itself: remove autostart, quit other Queet processes, move to Trash, quit
+func deleteSelf() {
+    try? SMAppService.mainApp.unregister()
+    NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        .filter { $0.processIdentifier != getpid() }.forEach { $0.forceTerminate() }
+    NSWorkspace.shared.recycle([Bundle.main.bundleURL]) { _, _ in exit(0) }
+}
+
+/// All own processes whose executable is inside the bundle
+func processesIn(_ package: String) -> [pid_t] {
+    var pids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
+    let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+    var buffer = [CChar](repeating: 0, count: 4096)
+    return pids.prefix(max(count, 0)).filter { pid in
+        pid > 0 && pid != getpid() && proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0
+            && String(cString: buffer).hasPrefix(package + "/")
+    }
+}
+
+/// Is the app currently showing a dialog or sheet (Save, confirm quit)?
+func isAskingUser(_ app: NSRunningApplication) -> Bool {
+    let el = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(el, 0.5)
+    guard let window: [AXUIElement] = attr(el, kAXWindowsAttribute) else { return false }
+    return window.contains { f in
+        (attr(f, kAXSubroleAttribute) as String?) == kAXDialogSubrole
+            || ((attr(f, kAXChildrenAttribute) as [AXUIElement]?) ?? []).contains { (attr($0, kAXRoleAttribute) as String?) == kAXSheetRole }
+    }
+}
+
+/// `completion(true)` as soon as nothing from the bundle is running any more; `completion(false)` if the app stays open
+func forceQuit(_ package: String, completion: ((Bool) -> Void)? = nil) {
+    guard package != Bundle.main.bundlePath else { completion?(false); return }
+    let apps = NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.resolvingSymlinksInPath().path == package }
+    guard !apps.isEmpty || !processesIn(package).isEmpty else { completion?(true); return }
+    log("Quit app (Finder): \((package as NSString).lastPathComponent)")
+    apps.forEach { $0.terminate() }
+    followUp(package, apps, step: 1, dialog: false, completion: completion)
+}
+
+private func followUp(_ package: String, _ apps: [NSRunningApplication], step: Int, dialog: Bool, completion: ((Bool) -> Void)?) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        let remaining = apps.filter { !$0.isTerminated }
+        if !remaining.isEmpty {
+            // Without permission Queet sees no dialogs, so never force quit (unsaved documents)
+            guard AXIsProcessTrusted() else { log("Force quit skipped: no permission"); completion?(false); return }
+            if remaining.contains(where: isAskingUser) {
+                if step < 600 { followUp(package, apps, step: step + 1, dialog: true, completion: completion) } // up to 5 min
+                else { completion?(false) }
+                return
+            }
+            // Dialog gone, app still running: quitting was cancelled, so leave it open
+            if dialog { log("Quit cancelled: \((package as NSString).lastPathComponent)"); completion?(false); return }
+            if step < 6 { followUp(package, apps, step: step + 1, dialog: false, completion: completion); return } // 3 s of time
+            for a in remaining { log("Force-quit: \(a.bundleIdentifier ?? "?")"); a.forceTerminate() }
+        }
+        // Give helper processes a moment, then first gently, then forcibly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            let rest = processesIn(package); guard !rest.isEmpty else { completion?(true); return }
+            log("Quitting \(rest.count) remaining processes"); rest.forEach { kill($0, SIGTERM) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                processesIn(package).forEach { kill($0, SIGKILL) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { completion?(processesIn(package).isEmpty) }
+            }
+        }
+    }
+}
+
+// MARK: Launch
+
+/// At login Queet registers itself (System Settings > General > Login Items).
+/// Only once, so that turning it off there sticks.
+func setUpAutostart() {
+    guard !defaults.bool(forKey: "autostart-eingerichtet"), Bundle.main.bundlePath.hasPrefix("/Applications/") else { return }
+    do { try SMAppService.mainApp.register(); defaults.set(true, forKey: "autostart-eingerichtet"); log("Autostart registered") }
+    catch { log("Autostart: \(error)") }
+}
+
+/// Start time of a process (sysctl)
+func startTime(_ pid: pid_t) -> Date? {
+    var info = kinfo_proc(); var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    let t = info.kp_proc.p_starttime
+    return Date(timeIntervalSince1970: Double(t.tv_sec) + Double(t.tv_usec) / 1_000_000)
+}
+
+/// Launched by login? Then without a window. Detects the login event or a launch
+/// shortly after the Dock (the Dock starts with every login).
+func launchedAtLogin() -> Bool {
+    if let e = NSAppleEventManager.shared().currentAppleEvent,
+       e.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem { return true }
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
+          let d = startTime(dock.processIdentifier),
+          let me = startTime(ProcessInfo.processInfo.processIdentifier) else { return false }
+    return me.timeIntervalSince(d) < 90
+}
+
+/// Launched from the DMG or the Downloads folder: offer to move Queet to "Applications"
+func offerMoveToApplications() -> Bool {
+    let path = Bundle.main.bundlePath
+    guard !path.hasPrefix("/Applications/") else { return false }
+    NSApp.activate()
+    let a = NSAlert()
+    a.messageText = L("Queet in „Programme“ legen?", "Move Queet to Applications?")
+    a.informativeText = L("Dann startet Queet bei jeder Anmeldung von selbst.", "Then Queet starts by itself at every login.")
+    a.addButton(withTitle: L("In „Programme“ legen", "Move to Applications")); a.addButton(withTitle: L("Nicht jetzt", "Not Now"))
+    guard a.runModal() == .alertFirstButtonReturn else { return false }
+    let target = URL(fileURLWithPath: "/Applications/Queet.app")
+    let fm = FileManager.default
+    do {
+        if fm.fileExists(atPath: target.path) { try fm.trashItem(at: target, resultingItemURL: nil) }
+        try fm.copyItem(at: Bundle.main.bundleURL, to: target)
+    } catch {
+        let f = NSAlert(); f.messageText = L("Das hat nicht geklappt.", "That didn’t work.")
+        f.informativeText = L("Zieh Queet bitte selbst in den Ordner „Programme“.", "Please drag Queet into the Applications folder yourself."); f.runModal(); return false
+    }
+    // The user already opened the copy, macOS should not ask again
+    let x = Process(); x.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+    x.arguments = ["-dr", "com.apple.quarantine", target.path]; try? x.run(); x.waitUntilExit()
+    let k = NSWorkspace.OpenConfiguration(); k.createsNewApplicationInstance = true
+    NSWorkspace.shared.openApplication(at: target, configuration: k) { _, _ in DispatchQueue.main.async { exit(0) } }
+    return true
+}
+
+/// Starts the settings window as its own process; the helper stays without UI
+func openSettings() {
+    let p = Process(); p.executableURL = Bundle.main.executableURL
+    p.arguments = ["--settings"]
+    p.standardError = FileHandle.nullDevice // do not put the window's messages in the log
+    try? p.run()
+}
+
+final class Background: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let launchedQuietly = CommandLine.arguments.contains("--quiet") || launchedAtLogin()
+        if !launchedQuietly, offerMoveToApplications() { return }
+        setUpAutostart()
+        startBackground()
+        if !launchedQuietly { openSettings() }
+    }
+    /// When the user opens Queet (Spotlight, double-click), macOS sends that to the running helper
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openSettings(); return false
+    }
+}
+let background = Background()
+NSApplication.shared.servicesProvider = services
+
+if CommandLine.arguments.contains("--check") {
+    print(AXIsProcessTrusted() ? "Permission: yes" : "Permission: no")
+    print("Autostart:", SMAppService.mainApp.status.rawValue == 1 ? "on" : "off")
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        print(app.bundleIdentifier ?? "?", isCandidate(app) ? "would be quit without windows" : "exempt", hasWindow(app) ? "– has windows" : "– no windows")
+    }
+    exit(0)
+}
+let me = ProcessInfo.processInfo.processIdentifier
+let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.zzuuuiii.queet").filter { $0.processIdentifier != me }
+if CommandLine.arguments.contains("--settings") || !others.isEmpty {
+    // Only the settings window, its own process that ends with the window.
+    // If one is already open, bring it to the front.
+    if let existing = others.first(where: { $0.activationPolicy == .regular }) { existing.activate(); exit(0) }
+    SettingsApp.start()
+} else {
+    // Background helper without UI (no Dock icon: LSUIElement)
+    NSApplication.shared.delegate = background
+}
+NSApplication.shared.run()

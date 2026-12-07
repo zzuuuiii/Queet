@@ -1,0 +1,4 @@
+local.sh
+*.dmg
+*.zip
+.DS_Store
