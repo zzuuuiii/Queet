@@ -76,6 +76,12 @@ enum Updater {
         p.waitUntilExit(); return p.terminationStatus
     }
 
+    /// Runs the tool off the main thread so the UI stays responsive
+    @discardableResult
+    static func runAsync(_ path: String, _ arguments: [String]) async -> Int32 {
+        await Task.detached { run(path, arguments) }.value
+    }
+
     @MainActor static func install(_ url: URL) async throws {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("Queet-Update-\(UUID().uuidString)")
@@ -87,11 +93,11 @@ enum Updater {
         try fm.moveItem(at: downloaded, to: dmg)
         let mount = folder.appendingPathComponent("dmg")
         try fm.createDirectory(at: mount, withIntermediateDirectories: true)
-        guard run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount.path, dmg.path]) == 0
+        guard await runAsync("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount.path, dmg.path]) == 0
         else { throw UpdateError(L("Die geladene Datei ließ sich nicht öffnen.", "The downloaded file could not be opened.")) }
         let new = folder.appendingPathComponent("Queet.app")
-        let copied = run("/usr/bin/ditto", [mount.appendingPathComponent("Queet.app").path, new.path])
-        run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+        let copied = await runAsync("/usr/bin/ditto", [mount.appendingPathComponent("Queet.app").path, new.path])
+        await runAsync("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
         guard copied == 0 else { throw UpdateError(L("In der geladenen Datei fehlt Queet.", "Queet is missing from the downloaded file.")) }
 
         // Only install the same app from the same sender
@@ -100,9 +106,19 @@ enum Updater {
         else { throw UpdateError(L("Die geladene Version ist nicht richtig signiert und wurde nicht installiert.", "The downloaded version is not signed correctly and was not installed.")) }
 
         let target = URL(fileURLWithPath: "/Applications/Queet.app")
-        if fm.fileExists(atPath: target.path) { try fm.trashItem(at: target, resultingItemURL: nil) }
-        try fm.copyItem(at: new, to: target)
-        run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", target.path])
+        // Set the old version aside, put the new one in place, then remove the old one (not into the Trash)
+        let aside = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: target, create: true)
+        let previous = aside.appendingPathComponent("Queet.app")
+        let hadOld = fm.fileExists(atPath: target.path)
+        if hadOld { try fm.moveItem(at: target, to: previous) }
+        do { try fm.copyItem(at: new, to: target) } catch {
+            // Do not leave the user without an app: put the old one back
+            if hadOld { try? fm.removeItem(at: target); try? fm.moveItem(at: previous, to: target) }
+            try? fm.removeItem(at: aside)
+            throw error
+        }
+        try? fm.removeItem(at: aside)
+        await runAsync("/usr/bin/xattr", ["-dr", "com.apple.quarantine", target.path])
 
         // Quit the old version's background helper, start the new version
         let me = ProcessInfo.processInfo.processIdentifier

@@ -45,6 +45,9 @@ func isExempt(_ app: NSRunningApplication) -> Bool {
     return list.contains { $0.caseInsensitiveCompare(id) == .orderedSame }
 }
 
+/// Exempt by bundle ID (Finder, Queet, user exceptions); unlike isExempt(), an app without an ID does not count
+func isListedExempt(_ app: NSRunningApplication) -> Bool { app.bundleIdentifier != nil && isExempt(app) }
+
 func attr<T>(_ el: AXUIElement, _ n: String) -> T? {
     var v: CFTypeRef?
     guard AXUIElementCopyAttributeValue(el, n as CFString, &v) == .success else { return nil }
@@ -131,8 +134,26 @@ func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: S
             // Add to "Recently quit" only once it is really gone (cancelling on unsaved changes)
             quitByMe.insert(pid)
             app.terminate() // like Command-Q: the app may ask (e.g. unsaved changes)
+            dropMarkIfCancelled(app, tries: 0)
         }
     }
+}
+
+/// If the app did not quit (user cancelled, e.g. at a Save dialog), it must not count as quit by Queet
+func dropMarkIfCancelled(_ app: NSRunningApplication, tries: Int) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+        guard !app.isTerminated else { return }
+        if isAskingUser(app), tries < 60 { dropMarkIfCancelled(app, tries: tries + 1); return }
+        quitByMe.remove(app.processIdentifier)
+    }
+}
+
+/// Does the app have any window at all (whatever its subrole)? On error: yes.
+func hasAnyWindow(_ app: NSRunningApplication) -> Bool {
+    let a = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(a, 0.5)
+    guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { return true }
+    return !ws.isEmpty
 }
 
 /// The app with the topmost visible window behind the app pid (like macOS after quitting)
@@ -339,7 +360,7 @@ func relaunched(_ app: NSRunningApplication) {
 func quitPackage(_ package: String, _ app: NSRunningApplication) {
     let services = launchdServices()
     NSWorkspace.shared.runningApplications.filter { a in
-        guard a != app, !services.contains(a.processIdentifier), let p = a.bundleURL?.resolvingSymlinksInPath().path else { return false }
+        guard a != app, !services.contains(a.processIdentifier), !isListedExempt(a), let p = a.bundleURL?.resolvingSymlinksInPath().path else { return false }
         return p == package || p.hasPrefix(package + "/")
     }.forEach { $0.forceTerminate() }
     app.forceTerminate()
@@ -390,6 +411,8 @@ private func followUpCmdQ(_ app: NSRunningApplication, _ children: [(pid: pid_t,
             log("⌘Q: \(app.bundleIdentifier ?? "?") kept running in the menu bar, quitting everything in the bundle")
             quitRecords[package] = nil; quitPackage(package, app)
         } else {
+            // Never force-quit while any window, sheet or dialog is left (unsaved content)
+            if hasAnyWindow(app) { followUpCmdQ(app, children, step: step + 1, withoutSince: since); return }
             log("⌘Q: \(app.bundleIdentifier ?? "?") not responding, force-quit")
             app.forceTerminate(); quitLeftovers(children)
         }
@@ -466,6 +489,7 @@ func watchInput() {
         let pid = app.processIdentifier
         checkQueue.async {
             let a = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(a, 0.5)
             guard let window: AXUIElement = attr(a, kAXFocusedWindowAttribute) else { return }
             DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false) }
         }
@@ -705,8 +729,17 @@ func offerMoveToApplications() -> Bool {
     let target = URL(fileURLWithPath: "/Applications/Queet.app")
     let fm = FileManager.default
     do {
-        if fm.fileExists(atPath: target.path) { try fm.trashItem(at: target, resultingItemURL: nil) }
-        try fm.copyItem(at: Bundle.main.bundleURL, to: target)
+        // Replace an older copy without putting it into the Trash
+        let aside = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: target, create: true)
+        let old = aside.appendingPathComponent("Queet.app")
+        let hadOld = fm.fileExists(atPath: target.path)
+        if hadOld { try fm.moveItem(at: target, to: old) }
+        do { try fm.copyItem(at: Bundle.main.bundleURL, to: target) } catch {
+            if hadOld { try? fm.removeItem(at: target); try? fm.moveItem(at: old, to: target) }
+            try? fm.removeItem(at: aside)
+            throw error
+        }
+        try? fm.removeItem(at: aside)
     } catch {
         let f = NSAlert(); f.messageText = L("Das hat nicht geklappt.", "That didn’t work.")
         f.informativeText = L("Zieh Queet bitte selbst in den Ordner „Programme“.", "Please drag Queet into the Applications folder yourself."); f.runModal(); return false
