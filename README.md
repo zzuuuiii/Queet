@@ -47,11 +47,11 @@ After that, Queet starts at every login by itself and runs invisibly. If you ope
 
 Queet is available in English and German and follows the system language (including the per-app language setting). If the system language is neither, Queet uses English.
 
-With the settings open, you get new versions via the menu Queet > Check for Updates.
+Queet updates itself: once a day it looks for a new version and installs it quietly in the background. With the settings open, you can also check right away via the menu Queet > Check for Updates.
 
 ## Privacy
 
-Queet sends no data anywhere and has no account. The only network request is the optional update check, which asks GitHub for the latest release when you choose Check for Updates.
+Queet sends no data anywhere and has no account. The only network request is the update check, which asks GitHub once a day for the latest release. To turn it off: `defaults write com.zzuuuiii.queet auto-update -bool false`.
 
 ## License
 

@@ -45,7 +45,7 @@ Bei einem Sichern-Dialog wartet Queet, bis du dich entschieden hast.
 
 Danach startet Queet bei jeder Anmeldung von selbst und läuft unsichtbar. Öffnest du Queet noch einmal, kommen die Einstellungen: ein- und ausschalten, Wartezeit und Apps, die nie beendet werden sollen.
 
-Neue Versionen holst du dir bei offenen Einstellungen über das Menü Queet > Nach Updates suchen.
+Queet aktualisiert sich selbst: Einmal am Tag sucht es nach einer neuen Version und installiert sie still im Hintergrund. Bei offenen Einstellungen kannst du auch sofort über das Menü Queet > Nach Updates suchen nachsehen.
 
 ## Sprache
 
@@ -53,7 +53,7 @@ Queet gibt es auf Deutsch und Englisch und folgt der Systemsprache (auch der Spr
 
 ## Datenschutz
 
-Queet sendet keine Daten und hat kein Konto. Die einzige Netzwerkanfrage ist die Update-Suche: Sie fragt bei GitHub nach der neuesten Version, wenn du „Nach Updates suchen“ wählst.
+Queet sendet keine Daten und hat kein Konto. Die einzige Netzwerkanfrage ist die Update-Suche: Sie fragt einmal am Tag bei GitHub nach der neuesten Version. Abschalten: `defaults write com.zzuuuiii.queet auto-update -bool false`.
 
 ## Lizenz
 

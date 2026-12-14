@@ -139,13 +139,31 @@ func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: S
     }
 }
 
-/// If the app did not quit (user cancelled, e.g. at a Save dialog), it must not count as quit by Queet
+/// If the app did not quit (user cancelled, e.g. at a Save dialog), it must not count as quit by Queet.
+/// Some apps take several seconds to quit (WhatsApp, Electron): as long as they show no window
+/// again, keep the mark, otherwise they are missing from "Recently quit".
 func dropMarkIfCancelled(_ app: NSRunningApplication, tries: Int) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-        guard !app.isTerminated else { return }
-        if isAskingUser(app), tries < 60 { dropMarkIfCancelled(app, tries: tries + 1); return }
-        quitByMe.remove(app.processIdentifier)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+        guard !app.isTerminated, quitByMe.contains(app.processIdentifier) else { return }
+        // Ask the app off the main thread: an app busy quitting may answer slowly
+        checkQueue.async {
+            let asking = isAskingUser(app), window = !asking && showsWindowAgain(app)
+            DispatchQueue.main.async {
+                guard !app.isTerminated else { return }
+                if asking && tries < 150 || !asking && !window && tries < 30 { dropMarkIfCancelled(app, tries: tries + 1); return } // 5 min, 1 min
+                quitByMe.remove(app.processIdentifier)
+            }
+        }
     }
+}
+
+/// A normal or minimized window is visible again (quitting cancelled). An app that is busy
+/// quitting and does not answer counts as no window.
+func showsWindowAgain(_ app: NSRunningApplication) -> Bool {
+    let a = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(a, 0.3)
+    guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { return false }
+    return ws.contains { (attr($0, kAXSubroleAttribute) as String?) == kAXStandardWindowSubrole as String || (attr($0, kAXMinimizedAttribute) as Bool?) == true }
 }
 
 /// Does the app have any window at all (whatever its subrole)? On error: yes.
@@ -766,6 +784,7 @@ final class Background: NSObject, NSApplicationDelegate {
         if !launchedQuietly, offerMoveToApplications() { return }
         setUpAutostart()
         startBackground()
+        Updater.startAutomatic()
         if !launchedQuietly { openSettings() }
     }
     /// When the user opens Queet (Spotlight, double-click), macOS sends that to the running helper
@@ -786,7 +805,9 @@ if CommandLine.arguments.contains("--check") {
 }
 let me = ProcessInfo.processInfo.processIdentifier
 let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.zzuuuiii.queet").filter { $0.processIdentifier != me }
-if CommandLine.arguments.contains("--settings") || !others.isEmpty {
+// Only a settings window running (e.g. opened during an update restart): become the helper
+let helperRunning = others.contains { $0.activationPolicy != .regular }
+if CommandLine.arguments.contains("--settings") || helperRunning {
     // Only the settings window, its own process that ends with the window.
     // If one is already open, bring it to the front.
     if let existing = others.first(where: { $0.activationPolicy == .regular }) { existing.activate(); exit(0) }
