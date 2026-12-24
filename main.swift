@@ -54,6 +54,32 @@ func attr<T>(_ el: AXUIElement, _ n: String) -> T? {
     return v as? T
 }
 
+// MARK: Locked screen
+
+/// While the screen is locked, macOS brings the login window to the front and Accessibility no longer
+/// lists the windows of other apps. Every app then looks as if it had no window, so nothing is quit.
+var lockCount = 0          // a check that was started before locking is dropped
+var unlockedAt = Date.distantPast
+
+func screenLocked() -> Bool {
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.loginwindow" { return true }
+    guard let s = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+    // Another user is active (fast user switching): same situation
+    return (s["CGSSessionScreenIsLocked"] as? Bool) == true || (s["kCGSSessionOnConsoleKey"] as? Bool) == false
+}
+
+/// Locked, or unlocked so recently that the windows may not be listed again yet
+func windowsUnknown() -> Bool { screenLocked() || Date().timeIntervalSince(unlockedAt) < 3 }
+
+func watchLock() {
+    let nc = DistributedNotificationCenter.default()
+    nc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in lockCount += 1 }
+    nc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in
+        unlockedAt = Date()
+        for t in [1.0, 3.0] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { if !screenLocked() { catchUp() } } }
+    }
+}
+
 /// Does the app still have a real window? When in doubt, yes (then nothing is quit).
 func hasWindow(_ app: NSRunningApplication) -> Bool {
     let pid = app.processIdentifier
@@ -88,6 +114,7 @@ func grace(_ app: NSRunningApplication, panel: Bool) -> Double {
     let pid = app.processIdentifier
     if panel { return longGrace() } // Open/Save window closed: usually the document follows right away
     if let start = app.launchDate, Date().timeIntervalSince(start) < 15 { return longGrace() }
+    if Date().timeIntervalSince(unlockedAt) < 3 { return longGrace() }
     if let t = lastWindowActivity[pid], Date().timeIntervalSince(t) < 3 { return longGrace() }
     return shortGrace()
 }
@@ -106,16 +133,17 @@ func hasMinimized(_ app: NSRunningApplication) -> Bool {
 /// hidden: the app hid itself completely when closing (e.g. Gemini). Then all that counts is whether it
 /// is still hidden and has no minimized window; its hidden windows do not count.
 func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: String) {
-    guard !scheduled.contains(pid) else { return }
+    guard !scheduled.contains(pid), !screenLocked() else { return }
     guard let app0 = NSRunningApplication(processIdentifier: pid) else { return }
     scheduled.insert(pid)
-    let f = grace(app0, panel: panel)
+    let f = grace(app0, panel: panel), locks = lockCount
+    func undisturbed() -> Bool { locks == lockCount && !screenLocked() }
     // Normal closing of the last window: bring the app behind it to the front immediately, not only
     // after quitting (otherwise focus briefly stays with the windowless app)
     // (wait briefly until the window has vanished from the list)
     if !panel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            guard app0.isActive, isCandidate(app0), !(hidden ? (!app0.isHidden || hasMinimized(app0)) : hasWindow(app0)),
+            guard undisturbed(), app0.isActive, isCandidate(app0), !(hidden ? (!app0.isHidden || hasMinimized(app0)) : hasWindow(app0)),
                   let next = appBehind(pid) else { return }
             bringToFront(next)
         }
@@ -125,10 +153,10 @@ func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: S
         hidden ? (!app.isHidden || hasMinimized(app)) : hasWindow(app)
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + f) {
-        guard let app = NSRunningApplication(processIdentifier: pid), isCandidate(app), !isOpen(app) else { scheduled.remove(pid); return }
+        guard undisturbed(), let app = NSRunningApplication(processIdentifier: pid), isCandidate(app), !isOpen(app) else { scheduled.remove(pid); return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             scheduled.remove(pid)
-            guard isCandidate(app), !isOpen(app) else { return }
+            guard undisturbed(), isCandidate(app), !isOpen(app) else { return }
             hadMainWindow.remove(pid)
             log("quitting \(app.bundleIdentifier ?? "?") (\(reason), delay \(f) s)")
             // Add to "Recently quit" only once it is really gone (cancelling on unsaved changes)
@@ -233,6 +261,8 @@ func closedWindowRole(_ pid: pid_t, _ el: AXUIElement) -> String {
 
 let axCallback: AXObserverCallback = { _, element, name, refcon in
     let pid = pid_t(Int(bitPattern: refcon))
+    // Keep our own list as it is while locked; hasWindow() drops windows that are really gone
+    if name as String != kAXWindowCreatedNotification, screenLocked() { return }
     // Set the timestamp only after the check, otherwise the closing itself counts as "just active"
     defer { lastWindowActivity[pid] = Date() }
     if name as String == kAXWindowCreatedNotification {
@@ -302,6 +332,7 @@ let checkQueue = DispatchQueue(label: "queet.click", qos: .userInitiated)
 
 func closeDetected(_ pid: pid_t, _ window: AXUIElement, wasHidden: Bool) {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+        guard !screenLocked() else { return }
         // The app hid itself completely when closing instead of closing the window (Gemini).
         // Command-H alone does not trigger this, because the red button or Command-W must come first.
         if let app = NSRunningApplication(processIdentifier: pid), app.isHidden, !wasHidden {
@@ -363,7 +394,7 @@ func relaunched(_ app: NSRunningApplication) {
           q.pid != app.processIdentifier, Date().timeIntervalSince(q.time) < 30 else { return }
     for t in [2.0, 5.0] {
         DispatchQueue.main.asyncAfter(deadline: .now() + t) {
-            guard quitRecords[package] != nil, !app.isTerminated, !app.isActive, !defaults.bool(forKey: "pause"), !isExempt(app), hasNoWindow(app), !isAskingUser(app) else { return }
+            guard quitRecords[package] != nil, !app.isTerminated, !app.isActive, !defaults.bool(forKey: "pause"), !isExempt(app), !windowsUnknown(), hasNoWindow(app), !isAskingUser(app) else { return }
             quitRecords[package] = nil
             log("⌘Q: \(app.bundleIdentifier ?? "?") relaunched itself in the background, quitting everything in the bundle")
             quitPackage(package, app)
@@ -410,6 +441,8 @@ private func followUpCmdQ(_ app: NSRunningApplication, _ children: [(pid: pid_t,
         if app.isTerminated { quitLeftovers(children); return }
         // Not isCandidate(): in the bar the app often reports itself as a menu bar app
         guard step < 600, !defaults.bool(forKey: "pause"), !isExempt(app) else { return } // wait at most 5 min
+        // Locked: a Save dialog would be invisible to Queet, so wait instead of force-quitting
+        if windowsUnknown() { followUpCmdQ(app, children, step: step, withoutSince: nil); return }
         if isAskingUser(app) { followUpCmdQ(app, children, step: step + 1, withoutSince: nil); return }
         guard hasNoWindow(app) else {
             // Window still there: the app may close its windows for a few seconds
@@ -582,7 +615,7 @@ func startWhenTrusted() {
     if AXIsProcessTrusted() {
         observingSince = Date()
         AXUIElementSetMessagingTimeout(systemWide, 1.0)
-        observeAll(); watchInput(); log("running"); return
+        observeAll(); watchInput(); watchLock(); log("running"); return
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { startWhenTrusted() }
 }
@@ -682,6 +715,8 @@ private func followUp(_ package: String, _ apps: [NSRunningApplication], step: I
         if !remaining.isEmpty {
             // Without permission Queet sees no dialogs, so never force quit (unsaved documents)
             guard AXIsProcessTrusted() else { log("Force quit skipped: no permission"); completion?(false); return }
+            // Locked: a dialog would be invisible to Queet, so wait
+            if windowsUnknown() { followUp(package, apps, step: step, dialog: dialog, completion: completion); return }
             if remaining.contains(where: isAskingUser) {
                 if step < 600 { followUp(package, apps, step: step + 1, dialog: true, completion: completion) } // up to 5 min
                 else { completion?(false) }
@@ -797,6 +832,7 @@ NSApplication.shared.servicesProvider = services
 
 if CommandLine.arguments.contains("--check") {
     print(AXIsProcessTrusted() ? "Permission: yes" : "Permission: no")
+    print("Screen locked:", screenLocked() ? "yes" : "no")
     print("Autostart:", SMAppService.mainApp.status.rawValue == 1 ? "on" : "off")
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
         print(app.bundleIdentifier ?? "?", isCandidate(app) ? "would be quit without windows" : "exempt", hasWindow(app) ? "– has windows" : "– no windows")
