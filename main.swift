@@ -80,16 +80,94 @@ func watchLock() {
     }
 }
 
+// MARK: Windows according to the window server (public API, no permission needed)
+
+struct ServerWindow { let id: Int; let pid: pid_t; let onScreen: Bool; let frame: CGRect }
+
+/// Normal, visible-sized windows. Menu bars, icons and AppKit's unused 500 × 500 placeholder are left out.
+func serverWindows(_ option: CGWindowListOption) -> [ServerWindow] {
+    let list = (CGWindowListCopyWindowInfo([option, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    return list.compactMap { w in
+        guard (w[kCGWindowLayer as String] as? Int) == 0, (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              let id = w[kCGWindowNumber as String] as? Int, let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+              let b = w[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: b),
+              f.width > 100, f.height > 100 else { return nil }
+        let on = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        if !on && f.width == 500 && f.height == 500 && f.minX == 0 { return nil }
+        return ServerWindow(id: id, pid: pid, onScreen: on, frame: f)
+    }
+}
+
+/// Apps that were already running when Queet started: windows that Accessibility did not list then. They may
+/// be on another desktop. As long as one of them exists, the app is not quit.
+var unseen: [pid_t: Set<Int>] = [:]
+var notedUnseen: Set<pid_t> = [] // log it only once per app
+
+func rememberUnseen() {
+    let windows = Dictionary(grouping: serverWindows(.optionAll).filter { !$0.onScreen }, by: \.pid)
+    for (pid, list) in windows {
+        var rest = list
+        for (w, _) in subroles[pid] ?? [] { // minimized windows are off screen too, but known
+            guard let f = frame(w), let i = rest.firstIndex(where: { abs($0.frame.minX - f.minX) < 3 && abs($0.frame.minY - f.minY) < 3
+                && abs($0.frame.width - f.width) < 3 && abs($0.frame.height - f.height) < 3 }) else { continue }
+            rest.remove(at: i)
+        }
+        if !rest.isEmpty { unseen[pid] = Set(rest.map(\.id)) }
+    }
+}
+
+func hasUnseen(_ pid: pid_t) -> Bool {
+    guard let ids = unseen[pid] else { return false }
+    // Once on screen, Accessibility lists it as well (catchUp), so it is no longer unseen
+    let left = ids.intersection(serverWindows(.optionAll).filter { !$0.onScreen }.map(\.id))
+    unseen[pid] = left.isEmpty ? nil : left
+    return !left.isEmpty
+}
+
+func frame(_ w: AXUIElement) -> CGRect? {
+    var p: CFTypeRef?, s: CFTypeRef?, point = CGPoint.zero, size = CGSize.zero
+    guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &p) == .success,
+          AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &s) == .success,
+          let p, let s, CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+          AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &size) else { return nil }
+    return CGRect(origin: point, size: size)
+}
+
+/// Subrole of a window. Some apps (WhatsApp, Messages) report a minimized window as a dialog; only real
+/// windows can be minimized, so it counts as a normal one.
+func subrole(_ w: AXUIElement) -> String? {
+    let r = attr(w, kAXSubroleAttribute) as String?
+    if r != nil, r != kAXStandardWindowSubrole as String, (attr(w, kAXMinimizedAttribute) as Bool?) == true { return kAXStandardWindowSubrole as String }
+    return r
+}
+
+/// unknown: the app did not answer, or its last window is still disappearing. Then check again shortly
+enum WindowState { case open, none, unknown }
+
 /// Does the app still have a real window? When in doubt, yes (then nothing is quit).
-func hasWindow(_ app: NSRunningApplication) -> Bool {
+func hasWindow(_ app: NSRunningApplication) -> Bool { windowState(app) != .none }
+
+func windowState(_ app: NSRunningApplication) -> WindowState {
+    let state = accessibilityState(app)
+    guard state == .none else { return state }
+    let pid = app.processIdentifier
+    if hasUnseen(pid) {
+        if notedUnseen.insert(pid).inserted { log("left open: \(app.bundleIdentifier ?? "?") may have a window on another desktop (running before Queet)") }
+        return .open
+    }
+    // Second, independent source: never quit an app that still has a window on the screen
+    return serverWindows(.optionOnScreenOnly).contains { $0.pid == pid } ? .unknown : .none
+}
+
+func accessibilityState(_ app: NSRunningApplication) -> WindowState {
     let pid = app.processIdentifier
     let a = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(a, 0.5)
     var v: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(a, kAXWindowsAttribute as CFString, &v)
-    guard err == .success, let ws = v as? [AXUIElement] else { return true } // app not responding: leave it alone
+    guard err == .success, let ws = v as? [AXUIElement] else { return .unknown } // app not responding: leave it alone
     // Accessibility: every window counts, including minimized and hidden ones
-    if ws.contains(where: { (attr($0, kAXSubroleAttribute) as String?) != nil || (attr($0, kAXMinimizedAttribute) as Bool?) == true }) { return true }
+    if ws.contains(where: { (attr($0, kAXSubroleAttribute) as String?) != nil || (attr($0, kAXMinimizedAttribute) as Bool?) == true }) { return .open }
     // Windows on other desktops or in full screen are not listed by Accessibility.
     // So keep our own list: every normal window that opened and has not closed yet counts as open.
     // Re-check it fresh each time: Open/Save windows are often just hidden and do not count,
@@ -99,15 +177,14 @@ func hasWindow(_ app: NSRunningApplication) -> Bool {
     for (w, role) in subroles[pid] ?? [] {
         var v: CFTypeRef?
         if AXUIElementCopyAttributeValue(w, kAXRoleAttribute as CFString, &v) == .invalidUIElement { continue }
-        let now = (attr(w, kAXSubroleAttribute) as String?) ?? role
+        let now = subrole(w) ?? role
         let id = attr(w, kAXIdentifierAttribute) as String?
         let panel = id == "open-panel" || id == "save-panel"
         kept.append((w, panel ? "panel" : now))
         if !panel && now == kAXStandardWindowSubrole as String { isOpen = true }
     }
     subroles[pid] = kept
-    if isOpen { return true }
-    return false
+    return isOpen ? .open : .none
 }
 
 func grace(_ app: NSRunningApplication, panel: Bool) -> Double {
@@ -120,6 +197,8 @@ func grace(_ app: NSRunningApplication, panel: Bool) -> Double {
 }
 
 var scheduled: Set<pid_t> = []
+/// Another window was closed while a check was already running: check once more afterwards
+var again: [pid_t: (panel: Bool, hidden: Bool, reason: String)] = [:]
 var quitByMe: Set<pid_t> = []
 
 /// Does the app have a minimized window? (That keeps it open, even if it has hidden itself)
@@ -132,8 +211,9 @@ func hasMinimized(_ app: NSRunningApplication) -> Bool {
 
 /// hidden: the app hid itself completely when closing (e.g. Gemini). Then all that counts is whether it
 /// is still hidden and has no minimized window; its hidden windows do not count.
-func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: String) {
-    guard !scheduled.contains(pid), !screenLocked() else { return }
+func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: String, attempt: Int = 1) {
+    guard !screenLocked() else { return }
+    if scheduled.contains(pid) { again[pid] = (panel, hidden, reason); return }
     guard let app0 = NSRunningApplication(processIdentifier: pid) else { return }
     scheduled.insert(pid)
     let f = grace(app0, panel: panel), locks = lockCount
@@ -143,20 +223,34 @@ func checkApp(_ pid: pid_t, panel: Bool = false, hidden: Bool = false, reason: S
     // (wait briefly until the window has vanished from the list)
     if !panel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            guard undisturbed(), app0.isActive, isCandidate(app0), !(hidden ? (!app0.isHidden || hasMinimized(app0)) : hasWindow(app0)),
+            guard undisturbed(), app0.isActive, isCandidate(app0), hidden ? app0.isHidden && !hasMinimized(app0) : accessibilityState(app0) == .none && !hasUnseen(pid),
                   let next = appBehind(pid) else { return }
             bringToFront(next)
         }
     }
     // Check twice: after the grace period and once more shortly afterwards
-    func isOpen(_ app: NSRunningApplication) -> Bool {
-        hidden ? (!app.isHidden || hasMinimized(app)) : hasWindow(app)
+    func state(_ app: NSRunningApplication) -> WindowState {
+        hidden ? (!app.isHidden || hasMinimized(app) ? .open : .none) : windowState(app)
+    }
+    // Not quit: another window closed in the meantime → check again, app did not answer → try again shortly
+    func stay(_ result: WindowState?) {
+        scheduled.remove(pid)
+        let next = again.removeValue(forKey: pid)
+        guard undisturbed(), !app0.isTerminated else { return }
+        if let next { checkApp(pid, panel: next.panel, hidden: next.hidden, reason: next.reason) }
+        else if result == .unknown, attempt < 4 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { checkApp(pid, panel: panel, hidden: hidden, reason: reason, attempt: attempt + 1) }
+        }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + f) {
-        guard undisturbed(), let app = NSRunningApplication(processIdentifier: pid), isCandidate(app), !isOpen(app) else { scheduled.remove(pid); return }
+        guard undisturbed(), let app = NSRunningApplication(processIdentifier: pid), isCandidate(app) else { stay(nil); return }
+        let first = state(app)
+        guard first == .none else { stay(first); return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            scheduled.remove(pid)
-            guard undisturbed(), isCandidate(app), !isOpen(app) else { return }
+            guard undisturbed(), isCandidate(app) else { stay(nil); return }
+            let second = state(app)
+            guard second == .none else { stay(second); return }
+            scheduled.remove(pid); again[pid] = nil
             hadMainWindow.remove(pid)
             log("quitting \(app.bundleIdentifier ?? "?") (\(reason), delay \(f) s)")
             // Add to "Recently quit" only once it is really gone (cancelling on unsaved changes)
@@ -231,9 +325,17 @@ func isCandidate(_ app: NSRunningApplication) -> Bool {
 
 var observers: [pid_t: AXObserver] = [:]
 
+/// Get told when the window closes. A busy app may refuse at first, so try again.
+func watchClosing(_ pid: pid_t, _ w: AXUIElement, tries: Int = 0) {
+    guard let o = observers[pid] else { return }
+    let e = AXObserverAddNotification(o, w, kAXUIElementDestroyedNotification as CFString, UnsafeMutableRawPointer(bitPattern: Int(pid)))
+    guard e == .cannotComplete || e == .failure, tries < 3 else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + [0.3, 1, 3][tries]) { watchClosing(pid, w, tries: tries + 1) }
+}
+
 func trackWindow(_ pid: pid_t, _ w: AXUIElement) {
     if (subroles[pid] ?? []).contains(where: { CFEqual($0.0, w) }) { return }
-    var role = (attr(w, kAXSubroleAttribute) as String?) ?? "?"
+    var role = subrole(w) ?? "?"
     if let id = attr(w, kAXIdentifierAttribute) as String?, id == "open-panel" || id == "save-panel" { role = "panel" }
     subroles[pid, default: []].append((w, role))
     if role == kAXStandardWindowSubrole as String { hadMainWindow.insert(pid) }
@@ -243,7 +345,7 @@ func trackWindow(_ pid: pid_t, _ w: AXUIElement) {
         for t in [0.3, 1.0, 3.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) {
                 guard let i = subroles[pid]?.firstIndex(where: { CFEqual($0.0, w) }), subroles[pid]![i].1 == "?",
-                      let fresh = attr(w, kAXSubroleAttribute) as String? else { return }
+                      let fresh = subrole(w) else { return }
                 subroles[pid]![i].1 = fresh
                 if fresh == kAXStandardWindowSubrole as String { hadMainWindow.insert(pid) }
             }
@@ -266,10 +368,7 @@ let axCallback: AXObserverCallback = { _, element, name, refcon in
     // Set the timestamp only after the check, otherwise the closing itself counts as "just active"
     defer { lastWindowActivity[pid] = Date() }
     if name as String == kAXWindowCreatedNotification {
-        if let o = observers[pid] {
-            AXObserverAddNotification(o, element, kAXUIElementDestroyedNotification as CFString, refcon)
-            trackWindow(pid, element)
-        }
+        if observers[pid] != nil { watchClosing(pid, element); trackWindow(pid, element) }
     } else {
         // Only windows the helper knows as normal windows. Unknown ones (invisible
         // helper windows, e.g. in Mail, WhatsApp, Calendar at launch) trigger nothing: otherwise
@@ -292,15 +391,13 @@ func observeApp(_ app: NSRunningApplication) {
     let a = AXUIElementCreateApplication(pid)
     // Just-launched apps are sometimes not reachable yet: retry later
     guard AXObserverAddNotification(obs, a, kAXWindowCreatedNotification as CFString, ref) == .success else { return }
-    if let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) {
-        for w in ws { AXObserverAddNotification(obs, w, kAXUIElementDestroyedNotification as CFString, ref); trackWindow(pid, w) }
-    }
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
     observers[pid] = obs
+    if let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) { for w in ws { watchClosing(pid, w); trackWindow(pid, w) } }
 }
 
 func forget(_ pid: pid_t) {
-    subroles[pid] = nil; lastWindowActivity[pid] = nil; hadMainWindow.remove(pid)
+    subroles[pid] = nil; lastWindowActivity[pid] = nil; hadMainWindow.remove(pid); unseen[pid] = nil; notedUnseen.remove(pid); again[pid] = nil
     if let o = observers.removeValue(forKey: pid) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .defaultMode)
     }
@@ -310,15 +407,15 @@ func observeAll() { NSWorkspace.shared.runningApplications.forEach(observeApp) }
 
 /// Catch up on windows that only become visible now (e.g. after switching to another desktop).
 func catchUp() {
-    for (pid, obs) in observers {
+    for pid in observers.keys {
         let a = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(a, 0.3)
         guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { continue }
-        let ref = UnsafeMutableRawPointer(bitPattern: Int(pid))
-        for w in ws where !(subroles[pid] ?? []).contains(where: { CFEqual($0.0, w) }) {
-            AXObserverAddNotification(obs, w, kAXUIElementDestroyedNotification as CFString, ref)
-            trackWindow(pid, w)
-        }
+        for w in ws where !(subroles[pid] ?? []).contains(where: { CFEqual($0.0, w) }) { watchClosing(pid, w); trackWindow(pid, w) }
+    }
+    if !unseen.isEmpty {
+        let visible = Set(serverWindows(.optionOnScreenOnly).map(\.id))
+        for (pid, ids) in unseen { let left = ids.subtracting(visible); unseen[pid] = left.isEmpty ? nil : left }
     }
 }
 
@@ -330,9 +427,24 @@ func catchUp() {
 let systemWide = AXUIElementCreateSystemWide()
 let checkQueue = DispatchQueue(label: "queet.click", qos: .userInitiated)
 
-func closeDetected(_ pid: pid_t, _ window: AXUIElement, wasHidden: Bool) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-        guard !screenLocked() else { return }
+/// Accessibility lists only the windows of the current desktop. After a switch a window that is merely
+/// missing from the list is not closed.
+var desktopChangedAt = Date.distantPast
+/// Windows just taken for hidden. If the desktop changes right afterwards, that was the reason: undo.
+var justHidden: [(pid: pid_t, window: AXUIElement, role: String, time: Date)] = []
+
+func desktopChanged() {
+    desktopChangedAt = Date()
+    for h in justHidden where Date().timeIntervalSince(h.time) < 2 && observers[h.pid] != nil
+        && !(subroles[h.pid] ?? []).contains(where: { CFEqual($0.0, h.window) }) { subroles[h.pid, default: []].append((h.window, h.role)) }
+    justHidden = []
+}
+
+func closeDetected(_ pid: pid_t, _ window: AXUIElement, wasHidden: Bool, button: Bool, late: Bool = false) {
+    let since = Date()
+    DispatchQueue.main.asyncAfter(deadline: .now() + (late ? 1.2 : 0.4)) {
+        guard !screenLocked(), desktopChangedAt < since else { return }
+        if late, NSRunningApplication(processIdentifier: pid)?.isHidden ?? true { return }
         // The app hid itself completely when closing instead of closing the window (Gemini).
         // Command-H alone does not trigger this, because the red button or Command-W must come first.
         if let app = NSRunningApplication(processIdentifier: pid), app.isHidden, !wasHidden {
@@ -343,8 +455,12 @@ func closeDetected(_ pid: pid_t, _ window: AXUIElement, wasHidden: Bool) {
         let a = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(a, 0.5)
         guard let ws: [AXUIElement] = attr(a, kAXWindowsAttribute) else { return }
-        // Still visible (only a tab closed, Cancel chosen): do nothing
-        if ws.contains(where: { CFEqual($0, window) }) { return }
+        // Still visible (only a tab closed, Cancel chosen): do nothing. After the red button look
+        // once more: the button was held down for a moment or the app is slow
+        if ws.contains(where: { CFEqual($0, window) }) {
+            if button, !late { closeDetected(pid, window, wasHidden: wasHidden, button: true, late: true) }
+            return
+        }
         var v: CFTypeRef?
         // Really destroyed: the user closed it themselves, so check (even if the helper
         // did not know the window)
@@ -355,6 +471,8 @@ func closeDetected(_ pid: pid_t, _ window: AXUIElement, wasHidden: Bool) {
         // Hidden: remove it from our own list, otherwise it would still count as open
         if let i = subroles[pid]?.firstIndex(where: { CFEqual($0.0, window) }) {
             let role = subroles[pid]!.remove(at: i).1
+            justHidden.removeAll { Date().timeIntervalSince($0.time) > 2 }
+            justHidden.append((pid, window, role, Date()))
             guard role == kAXStandardWindowSubrole as String || role == "?" else { return }
         }
         log("Window hidden instead of closed: \(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "?")")
@@ -511,6 +629,16 @@ func hasNoWindow(_ app: NSRunningApplication) -> Bool {
     }
 }
 
+/// Is the click in an upper corner of any window (right corner: right-to-left languages)? Only then ask the
+/// app what is there: that is much more expensive and would otherwise happen on every click.
+func nearCloseButton(_ p: CGPoint) -> Bool {
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    return list.contains { w in
+        guard let b = w[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: b) else { return false }
+        return p.y >= f.minY - 5 && p.y <= f.minY + 90 && p.x >= f.minX - 5 && p.x <= f.maxX + 5 && (p.x <= f.minX + 130 || p.x >= f.maxX - 130)
+    }
+}
+
 func watchInput() {
     NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { _ in
         let p = NSEvent.mouseLocation
@@ -518,13 +646,14 @@ func watchInput() {
         // Accessibility counts from the top left, AppKit from the bottom left
         let x = Float(p.x), y = Float(height - p.y)
         checkQueue.async {
+            guard nearCloseButton(CGPoint(x: Double(x), y: Double(y))) else { return }
             var el: AXUIElement?
             guard AXUIElementCopyElementAtPosition(systemWide, x, y, &el) == .success, let el,
                   (attr(el, kAXSubroleAttribute) as String?) == kAXCloseButtonSubrole as String,
                   let window: AXUIElement = attr(el, kAXWindowAttribute) else { return }
             var pid: pid_t = 0
             AXUIElementGetPid(el, &pid)
-            DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false) }
+            DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false, button: true) }
         }
     }
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { e in
@@ -542,7 +671,7 @@ func watchInput() {
             let a = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(a, 0.5)
             guard let window: AXUIElement = attr(a, kAXFocusedWindowAttribute) else { return }
-            DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false) }
+            DispatchQueue.main.async { closeDetected(pid, window, wasHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false, button: false) }
         }
     }
 }
@@ -574,6 +703,7 @@ func startBackground() {
         forget(app.processIdentifier); knownApps.remove(app.processIdentifier)
     }
     nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { _ in
+        desktopChanged()
         // Windows appear in the list only after the switch animation: check several times
         for t in [0.5, 1.5, 3.0] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { catchUp() } }
     }
@@ -586,12 +716,10 @@ func startBackground() {
     }
 
     nc.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { n in
-        // Only apps launched after Queet: for older ones Queet does not know windows on other
-        // desktops and in full screen and would wrongly quit them on an app switch
-        // (seen with Safari after a Queet restart)
+        // Apps older than Queet may have windows on other desktops and in full screen that Queet does not
+        // know (seen with Safari after a Queet restart): windowState() takes care of that (unseen)
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              hadMainWindow.contains(app.processIdentifier),
-              let start = app.launchDate, let since = observingSince, start > since else { return }
+              hadMainWindow.contains(app.processIdentifier) else { return }
         checkApp(app.processIdentifier, reason: "app switched")
     }
 
@@ -607,15 +735,11 @@ func startBackground() {
     startWhenTrusted()
 }
 
-/// From here on Queet observes every freshly launched app from the start
-var observingSince: Date?
-
 // Wait for the permission without burdening the app
 func startWhenTrusted() {
     if AXIsProcessTrusted() {
-        observingSince = Date()
         AXUIElementSetMessagingTimeout(systemWide, 1.0)
-        observeAll(); watchInput(); watchLock(); log("running"); return
+        observeAll(); rememberUnseen(); watchInput(); watchLock(); log("running"); return
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { startWhenTrusted() }
 }
@@ -694,7 +818,7 @@ func isAskingUser(_ app: NSRunningApplication) -> Bool {
     AXUIElementSetMessagingTimeout(el, 0.5)
     guard let window: [AXUIElement] = attr(el, kAXWindowsAttribute) else { return false }
     return window.contains { f in
-        (attr(f, kAXSubroleAttribute) as String?) == kAXDialogSubrole
+        subrole(f) == kAXDialogSubrole // a minimized window is not a question
             || ((attr(f, kAXChildrenAttribute) as [AXUIElement]?) ?? []).contains { (attr($0, kAXRoleAttribute) as String?) == kAXSheetRole }
     }
 }

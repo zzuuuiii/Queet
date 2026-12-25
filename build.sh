@@ -40,4 +40,6 @@ fi
 # invalid signature) and restart without a window
 pkill -x queet 2>/dev/null || true
 rm -rf /Applications/Queet.app; ditto $A /Applications/Queet.app
-open -g /Applications/Queet.app --args --quiet
+# Clean environment: "open" passes on the caller's, and tools that tidy up their own processes by
+# environment variable (terminals, coding agents) would otherwise quit Queet with them later
+env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin open -g /Applications/Queet.app --args --quiet
