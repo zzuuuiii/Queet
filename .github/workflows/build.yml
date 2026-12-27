@@ -1,0 +1,34 @@
+# Builds Queet on GitHub and checks the result, for every change on main and every pull request.
+# Nothing is published here: releases are signed with a certificate that is not on GitHub, see release.sh.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+          BUILD_DIR="$RUNNER_TEMP/build" ./build.sh --no-install
+
+      - name: Test
+        run: scripts/check.sh
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v7
+        with:
+          name: Queet
+          path: ${{ runner.temp }}/build/Queet.dmg
+          retention-days: 7

@@ -23,7 +23,7 @@ enum Updater {
     static func latest() async throws -> (version: String, dmg: URL) {
         var request = URLRequest(url: source, timeoutInterval: 30)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Net.session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode ?? 200 == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = json["tag_name"] as? String,
@@ -169,7 +169,7 @@ enum Updater {
         let folder = fm.temporaryDirectory.appendingPathComponent("Queet-Update-\(UUID().uuidString)")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
-            let (downloaded, _) = try await URLSession.shared.download(from: url)
+            let (downloaded, _) = try await Net.session.download(from: url)
             let dmg = folder.appendingPathComponent("Queet.dmg")
             try fm.moveItem(at: downloaded, to: dmg)
             let mount = folder.appendingPathComponent("dmg")
@@ -184,6 +184,9 @@ enum Updater {
             guard Bundle(url: new)?.bundleIdentifier == Bundle.main.bundleIdentifier,
                   let old = certificate(Bundle.main.bundleURL), certificate(new) == old
             else { throw UpdateError(L("Die geladene Version ist nicht richtig signiert und wurde nicht installiert.", "The downloaded version is not signed correctly and was not installed.")) }
+            // An older or the same version in the file would be installed again every day
+            guard isNewer(Bundle(url: new)?.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0", than: current)
+            else { throw UpdateError(L("Die geladene Datei enthält keine neuere Version.", "The downloaded file doesn’t contain a newer version.")) }
             return folder
         } catch {
             try? fm.removeItem(at: folder); throw error
@@ -210,7 +213,7 @@ enum Updater {
 
     /// Start the new version once this process has ended (otherwise it would see the old one
     /// still running and only bring it to the front), then end this process.
-    static func restart(quietly: Bool) {
+    static func restart(quietly: Bool) -> Never {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "for i in $(seq 100); do kill -0 \(getpid()) 2>/dev/null || break; sleep 0.1; done; /usr/bin/open -n \(quietly ? "-g " : "")\"$0\"\(quietly ? " --args --quiet" : "")", target.path]
         try? p.run()

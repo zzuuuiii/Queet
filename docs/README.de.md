@@ -3,7 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../images/icon-dark.png">
-    <img src="../images/icon-light.png" width="160" alt="Queet-Symbol">
+    <img src="../images/icon-light.png" width="128" alt="Queet-Symbol">
   </picture>
 </p>
 
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zzuuuiii/Queet/releases/latest/download/Queet.dmg"><b>Queet herunterladen</b></a> (DMG, macOS 14 oder neuer)
+  <a href="https://github.com/zzuuuiii/Queet/releases/latest/download/Queet.dmg"><b>Queet herunterladen</b></a> (DMG, macOS 14 oder neuer, Apple-Chip und Intel)
 </p>
 
 <p align="center">
@@ -43,7 +43,7 @@ Bei einem Sichern-Dialog wartet Queet, bis du dich entschieden hast.
 2. Queet öffnen. Weil Queet nicht bei Apple beglaubigt ist, blockiert macOS das erste Öffnen. Dann unter Systemeinstellungen > Datenschutz & Sicherheit auf „Trotzdem öffnen“ klicken.
 3. Queet unter Bedienungshilfen erlauben. Nur so sieht Queet, wann ein Fenster zugeht.
 
-Danach startet Queet bei jeder Anmeldung von selbst und läuft unsichtbar. Öffnest du Queet noch einmal, kommen die Einstellungen: ein- und ausschalten, Wartezeit und Apps, die nie beendet werden sollen.
+Danach startet Queet bei jeder Anmeldung von selbst und läuft unsichtbar. Stürzt es ab oder beendet ein anderes Programm es gewaltsam, startet es von selbst neu. Öffnest du Queet noch einmal, kommen die Einstellungen: ein- und ausschalten, Wartezeit und Apps, die nie beendet werden sollen.
 
 Queet aktualisiert sich selbst: Einmal am Tag sucht es nach einer neuen Version und installiert sie still im Hintergrund. Bei offenen Einstellungen kannst du auch sofort über das Menü Queet > Nach Updates suchen nachsehen.
 
@@ -55,6 +55,15 @@ Queet gibt es auf Deutsch und Englisch und folgt der Systemsprache (auch der Spr
 
 Queet sendet keine Daten und hat kein Konto. Die einzige Netzwerkanfrage ist die Update-Suche: Sie fragt einmal am Tag bei GitHub nach der neuesten Version. Abschalten: `defaults write com.zzuuuiii.queet auto-update -bool false`.
 
+## Selbst bauen
+
+```sh
+./build.sh                # bauen und in /Applications installieren
+./build.sh --no-install   # nur bauen, erzeugt auch Queet.dmg
+```
+
+Braucht Xcode 26 oder neuer. Ohne Zertifikat wird die App ad hoc signiert und aktualisiert sich nicht selbst.
+
 ## Lizenz
 
-GPL-3.0. Selbst bauen geht mit `./build.sh` (braucht Xcode).
+GPL-3.0

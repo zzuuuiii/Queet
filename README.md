@@ -3,7 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/icon-dark.png">
-    <img src="images/icon-light.png" width="160" alt="Queet icon">
+    <img src="images/icon-light.png" width="128" alt="Queet icon">
   </picture>
 </p>
 
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zzuuuiii/Queet/releases/latest/download/Queet.dmg"><b>Download Queet</b></a> (DMG, macOS 14 or later)
+  <a href="https://github.com/zzuuuiii/Queet/releases/latest/download/Queet.dmg"><b>Download Queet</b></a> (DMG, macOS 14 or later, Apple silicon and Intel)
 </p>
 
 <p align="center">
@@ -43,7 +43,7 @@ If an app shows a save dialog, Queet waits until you have decided.
 2. Open Queet. Because Queet is not notarized by Apple, macOS blocks the first launch. Then click “Open Anyway” under System Settings > Privacy & Security.
 3. Allow Queet under Accessibility. That is the only way Queet can see when a window closes.
 
-After that, Queet starts at every login by itself and runs invisibly. If you open Queet again, the settings appear: switch it on and off, set the delay and choose apps that should never be quit.
+After that, Queet starts at every login by itself and runs invisibly. If it crashes or another program kills it, it starts again on its own. If you open Queet again, the settings appear: switch it on and off, set the delay and choose apps that should never be quit.
 
 Queet is available in English and German and follows the system language (including the per-app language setting). If the system language is neither, Queet uses English.
 
@@ -53,6 +53,15 @@ Queet updates itself: once a day it looks for a new version and installs it quie
 
 Queet sends no data anywhere and has no account. The only network request is the update check, which asks GitHub once a day for the latest release. To turn it off: `defaults write com.zzuuuiii.queet auto-update -bool false`.
 
+## Building
+
+```sh
+./build.sh                # build and install into /Applications
+./build.sh --no-install   # build only, also creates Queet.dmg
+```
+
+Needs Xcode 26 or later. Without a certificate the app is signed ad hoc and doesn’t update itself.
+
 ## License
 
-GPL-3.0. To build it yourself, run `./build.sh` (needs Xcode).
+GPL-3.0
