@@ -60,7 +60,7 @@ Queet sends no data anywhere and has no account. The only network request is the
 ./build.sh --no-install   # build only, also creates Queet.dmg
 ```
 
-Needs Xcode 26 or later. Without a certificate the app is signed ad hoc and doesn’t update itself.
+Needs Xcode 26 or later. Without a certificate the app is signed ad hoc and doesn’t update itself. Releases are built and signed on GitHub (`.github/workflows/release.yml`).
 
 ## License
 
